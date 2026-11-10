@@ -8,7 +8,7 @@
   "transient_prompt": {
     "foreground": "#FFFFFF",
     "background": "transparent",
-    "template": "<#3A86FF>󰝰</>  <#3A86FF>[</> <#FFFFFF>{{ .PWD }}</> <#3A86FF>]</> "
+    "template": "{{ $a := or .Env.OMP_ACCENT \"#3A86FF\" }}<{{ $a }}>󰝰</>  <{{ $a }}>[</> <#FFFFFF>{{ .PWD }}</> <{{ $a }}>]</> "
   },
 
   "blocks": [
@@ -35,7 +35,7 @@
           "style": "plain",
           "foreground": "#FFFFFF",
           "background": "transparent",
-          "template": " <#FFFFFF,#0078D4>  win11 </>"
+          "template": " {{ if .Env.OMP_ACCENT }}<#000000,{{ .Env.OMP_ACCENT }}>{{ else }}<#FFFFFF,#0078D4>{{ end }}  win11 </>"
         },
         {
           "type": "text",
@@ -80,7 +80,7 @@
           "style": "plain",
           "foreground": "#FFFFFF",
           "background": "transparent",
-          "template": "{{ $sv := .Env.OMP_SV }}{{ $svid := .Env.OMP_SVID }}{{ $svip := .Env.OMP_SVIP }}{{ $svport := .Env.OMP_SVPORT }}{{ $svdir := .Env.OMP_SVDIR }}{{ if $sv }} <#2EC4B6>󰒋</> <#FFFFFF>SV  : {{ $sv }}{{ if $svid }} <#5C6370>|</> <#2EC4B6>󰀄 </>ID : {{ $svid }}{{ end }}{{ if $svip }} <#5C6370>|</> <#2EC4B6>󰇧 </>IP : {{ $svip }}{{ end }}{{ if $svport }} <#5C6370>|</> <#2EC4B6>󰚥 </>PORT : {{ $svport }}{{ end }}{{ if $svdir }} <#5C6370>|</> <#2EC4B6>󰉋 </>DIR : {{ $svdir }}{{ end }}{{ if .Env.OMP_SVSTATE }} <#5C6370>|</> <#2EC4B6>󰐰 </>STAT : {{ if eq .Env.OMP_SVSTATE \"up\" }}<#90BE6D>󰗠</>{{ else if eq .Env.OMP_SVSTATE \"down\" }}<#FF2740>󰅙</>{{ else }}<#8D99AE>󰦖</>{{ end }}{{ end }}</> {{ end }}"
+          "template": "{{ $a := or .Env.OMP_ACCENT \"#2EC4B6\" }}{{ $sv := .Env.OMP_SV }}{{ $svid := .Env.OMP_SVID }}{{ $svip := .Env.OMP_SVIP }}{{ $svport := .Env.OMP_SVPORT }}{{ $svdir := .Env.OMP_SVDIR }}{{ if $sv }} <{{ $a }}>󰒋</> <#FFFFFF>SV  : {{ $sv }}{{ if $svid }} <#5C6370>|</> <{{ $a }}>󰀄 </>ID : {{ $svid }}{{ end }}{{ if $svip }} <#5C6370>|</> <{{ $a }}>󰇧 </>IP : {{ $svip }}{{ end }}{{ if $svport }} <#5C6370>|</> <{{ $a }}>󰚥 </>PORT : {{ $svport }}{{ end }}{{ if $svdir }} <#5C6370>|</> <{{ $a }}>󰉋 </>DIR : {{ $svdir }}{{ end }}{{ if .Env.OMP_SVSTATE }} <#5C6370>|</> <{{ $a }}>󰐰 </>STAT : {{ if eq .Env.OMP_SVSTATE \"up\" }}<#90BE6D>󰗠</>{{ else if eq .Env.OMP_SVSTATE \"down\" }}<#FF2740>󰅙</>{{ else }}<#8D99AE>󰦖</>{{ end }}{{ end }}</> {{ end }}"
         }
       ]
     },    
@@ -108,7 +108,7 @@
           "style": "plain",
           "foreground": "#FFFFFF",
           "background": "transparent",
-          "template": " <#3A86FF>󰝰</>  <#3A86FF>[</> <#FFFFFF>{{ .Path }}</> <#3A86FF>]</>  ",
+          "template": "{{ $a := or .Env.OMP_ACCENT \"#3A86FF\" }} <{{ $a }}>󰝰</>  <{{ $a }}>[</> <#FFFFFF>{{ .Path }}</> <{{ $a }}>]</>  ",
           "properties": {
             "style": "full",
             "right_format": "<#8AB4FF>%s</>"
@@ -171,14 +171,7 @@
           "style": "plain",
           "foreground": "#FFFFFF",
           "background": "transparent",
-          "template": " <#3A86FF>󰨊</> <#FFFFFF>pwsh</> "
-        },
-        {
-          "type": "text",
-          "style": "plain",
-          "foreground": "#5C6370",
-          "background": "transparent",
-          "template": " | "
+          "template": "{{ $a := or .Env.OMP_ACCENT \"#3A86FF\" }} <{{ $a }}>󰨊</> <#FFFFFF>pwsh</> "
         },
         {
           "type": "text",

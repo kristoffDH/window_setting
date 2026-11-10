@@ -278,6 +278,15 @@ function Set-SvPromptState {
         $result = $global:SvProbe.Results[$pair[1]]
         Set-Item "Env:$($pair[0])" $(if ($result) { $result } else { 'wait' })
     }
+
+    # SV 별 주색(OMP_ACCENT) — VM zsh 테마와 같은 규칙. 별칭에 -m1- · -m2- 가 있으면 그 색, 그 밖은 회색.
+    # SV 가 비면(선택 안 함 · 해제 · 취소) 지워서 테마의 기본색을 쓴다. 배지 · 경로 · pwsh · SV 줄 아이콘에 쓰인다.
+    $svName = ([string]$env:OMP_SV).ToLower()
+    $accent = if (-not $svName) { $null }
+        elseif ($svName -match '(^|-)m1(-|$)') { '#67FFF0' }
+        elseif ($svName -match '(^|-)m2(-|$)') { '#9AFF87' }
+        else { '#7F848E' }
+    if ($accent) { $env:OMP_ACCENT = $accent } else { Remove-Item Env:OMP_ACCENT -ErrorAction SilentlyContinue }
 }
 
 # omp는 모듈 안에서 자기 Set-PoshContext(빈 함수)를 먼저 찾으므로, 같은 이름의 함수로는 덮이지 않는다(실측).
@@ -3347,6 +3356,27 @@ function Get-SshConfigUnitRange {
     $end
 }
 
+function Get-SshConfigEmptyBanners {
+    # fnc-ignore
+    # Host가 하나도 없는 그룹 머리 단위들 (바로 다음 단위가 그룹 머리이거나 끝).
+    param($Units)
+
+    for ($i = 0; $i -lt $Units.Count; $i++) {
+        if ($Units[$i].Type -eq 'Banner' -and (Get-SshConfigUnitRange $Units $i) -eq $i + 1) { $Units[$i] }
+    }
+}
+
+function Remove-SshConfigLineRanges {
+    # fnc-ignore
+    # 줄 범위들([Start, End))을 뒤에서부터 지우고, 지운 자리마다 겹친 빈 줄을 하나로 줄인다.
+    param($Doc, $Ranges)
+
+    foreach ($r in @($Ranges | Sort-Object Start -Descending)) {
+        $Doc.Lines.RemoveRange($r.Start, $r.End - $r.Start)
+        Remove-SshConfigBlankRun -Doc $Doc -At $r.Start
+    }
+}
+
 function Read-SshConfigArrangeKey {
     # fnc-ignore
     # 정리 화면의 키 입력 (시험 때 이 함수만 바꿔 끼운다).
@@ -3655,7 +3685,7 @@ function Read-SshConfigAddAnswers {
 }
 
 function ssh-config {
-    # ~/.ssh/config의 Host를 터미널에서 관리한다. 인자 없으면 목록(그룹별), -a 추가 / -e 수정 / -d 삭제 / -m 순서·그룹 정리 (-h 사용법)
+    # ~/.ssh/config의 Host를 터미널에서 관리한다. 인자 없으면 목록(그룹별), -a 추가 / -e 수정 / -d 삭제(-g 그룹째, -Empty 빈 그룹) / -m 순서·그룹 정리 (-h 사용법)
     [CmdletBinding(DefaultParameterSetName = 'List')]
     param(
         [Parameter(ParameterSetName = 'List')][Alias('l')][switch]$List,
@@ -3674,7 +3704,8 @@ function ssh-config {
         [Parameter(ParameterSetName = 'Add')][Parameter(ParameterSetName = 'Edit')][Alias('i')][string]$IdentityFile,
         [Parameter(ParameterSetName = 'Add')][Parameter(ParameterSetName = 'Edit')][Alias('o')][string[]]$Option,
         [Parameter(ParameterSetName = 'Add')][string]$From,
-        [Parameter(ParameterSetName = 'List')][Parameter(ParameterSetName = 'Add')][Alias('g')][string]$Group,
+        [Parameter(ParameterSetName = 'List')][Parameter(ParameterSetName = 'Add')][Parameter(ParameterSetName = 'Delete')][Alias('g')][string]$Group,
+        [Parameter(ParameterSetName = 'Delete')][switch]$Empty,
         [Parameter(ParameterSetName = 'Edit')][Alias('x')][string[]]$Unset,
         [Parameter(ParameterSetName = 'Edit')][Alias('rn')][string]$Rename,
         [Parameter(ParameterSetName = 'Delete')][Alias('y')][switch]$Yes,
@@ -3694,7 +3725,9 @@ function ssh-config {
             @('ssh-config -a <별칭> <[사용자@]주소[:포트]>', 'Host 추가 (옵션으로 사용자·포트·키 등 지정)'),
             @('ssh-config -a', 'Host 추가 - 별칭·주소(·사용자·포트)를 묻고 키 파일·그룹은 목록에서 고른다'),
             @('ssh-config -e <별칭> [옵션]', 'Host 수정 (옵션 없이 쓰면 항목마다 물어본다)'),
-            @('ssh-config -d <별칭>... [-y]', 'Host 삭제 (확인 후, 여러 개는 공백·쉼표로)'),
+            @('ssh-config -d <별칭>... [-y]', 'Host 삭제 (확인 후, 여러 개는 공백·쉼표로. 그룹이 비면 그룹 머리도)'),
+            @('ssh-config -d -g <그룹> [-y]', '그룹째 삭제 - 그 그룹의 Host 전부와 그룹 머리'),
+            @('ssh-config -d -Empty [-y]', 'Host가 없는 빈 그룹 머리를 모두 삭제'),
             @('ssh-config -m', '순서·그룹 정리 화면 - 커서로 Host·그룹을 옮긴다')
         )
         $width = ($usage | ForEach-Object { Get-TextDisplayWidth $_[0] } | Measure-Object -Maximum).Maximum + 2
@@ -4071,8 +4104,67 @@ function ssh-config {
 
             'Delete' {
                 # 쉼표로 묶어 줘도 되게 한 번 더 나눈다.
+                # -y·-Empty는 삭제 전용이라 -d 없이 써도 PowerShell이 삭제로 고른다 (ssh-config -g X -y 가 그룹째 지워지는 것을 막는다).
+                if (-not $Delete) { throw '삭제는 -d 를 함께 주세요. 사용법: ssh-config -h' }
+
                 $wanted = @($names | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
-                if (-not $wanted) { throw '삭제할 별칭을 지정하세요. 사용법: ssh-config -h' }
+                if ($Group -and $Empty) { throw '-g 와 -Empty 는 함께 쓰지 않습니다. 사용법: ssh-config -h' }
+                if (($Group -or $Empty) -and $wanted) { throw ("-{0} 는 별칭과 함께 쓰지 않습니다: {1}" -f $(if ($Group) { 'g' } else { 'Empty' }), ($wanted -join ', ')) }
+                if (-not $wanted -and -not $Group -and -not $Empty) { throw '삭제할 별칭을 지정하세요 (그룹째: -d -g <그룹>, 빈 그룹 머리: -d -Empty). 사용법: ssh-config -h' }
+
+                # 그룹째 삭제(-g) / 빈 그룹 머리 정리(-Empty): 그룹은 기본 config의 주석 배너라 그 파일만 고친다.
+                if ($Group -or $Empty) {
+                    $mainPath = [IO.Path]::GetFullPath((Expand-UserPath $ConfigPath))
+                    if (-not (Test-Path -LiteralPath $mainPath)) { throw "config 파일이 없습니다: $mainPath" }
+                    $doc = Read-SshConfigDoc -Path $mainPath
+                    $units = (Get-SshConfigLayout -Doc $doc).Units
+                    $groupNames = @($units | Where-Object { $_.Type -eq 'Banner' } | ForEach-Object { $_.Name })
+
+                    if ($Empty) {
+                        $emptyUnits = @(Get-SshConfigEmptyBanners $units)
+                        if (-not $emptyUnits) { Write-Host '빈 그룹이 없습니다.' -ForegroundColor DarkGray; return }
+
+                        Write-Host ("{0}ssh-config:$esc[0m 지울 빈 그룹 머리 {1}개" -f $sub, $emptyUnits.Count)
+                        foreach ($u in $emptyUnits) { Write-Host ("  {0}[{1}]$esc[0m  {2}(비어 있음)$esc[0m" -f $head, $u.Name, $sub) }
+
+                        if (-not $Yes) {
+                            $answer = Read-Host '빈 그룹 머리를 삭제할까요? (y/N)'
+                            if ($answer -notmatch '^(y|yes)$') { Write-Host '취소했습니다.' -ForegroundColor DarkGray; return }
+                        }
+
+                        Remove-SshConfigLineRanges -Doc $doc -Ranges @($emptyUnits | ForEach-Object { [pscustomobject]@{ Start = $_.StartLine; End = $_.EndLine } })
+                        $backup = Save-SshConfigDoc -Doc $doc
+                        Write-Host ("빈 그룹 머리를 지웠습니다: {0}  {1}(백업: {2})$esc[0m" -f (($emptyUnits | ForEach-Object { $_.Name }) -join ', '), $sub, $backup) -ForegroundColor Green
+                        return
+                    }
+
+                    $hit = @($groupNames | Where-Object { $_ -ieq $Group })
+                    if (-not $hit) { $hit = @($groupNames | Where-Object { $_ -like "*$Group*" }) }
+                    if (-not $hit) { throw ("없는 그룹입니다: {0}  (그룹: {1})" -f $Group, $(if ($groupNames) { $groupNames -join ', ' } else { '없음' })) }
+                    if ($hit.Count -gt 1) { throw ("여러 그룹과 맞습니다: {0} - 정확한 이름을 주세요" -f ($hit -join ', ')) }
+
+                    $at = -1
+                    for ($i = 0; $i -lt $units.Count; $i++) { if ($units[$i].Type -eq 'Banner' -and $units[$i].Name -eq $hit[0]) { $at = $i; break } }
+                    $end = Get-SshConfigUnitRange $units $at
+                    $members = @(for ($i = $at + 1; $i -lt $end; $i++) { $units[$i] })
+
+                    Write-Host ("{0}ssh-config:$esc[0m 삭제할 그룹 {1}[{2}]$esc[0m  {0}(Host {3}개 - 그룹 머리와 Host 바로 위 주석도 함께)$esc[0m" -f $sub, $head, $hit[0], $members.Count)
+                    foreach ($m in $members) {
+                        Write-Host ("  {0}{1}$esc[0m  {2}{3}$esc[0m" -f $head, $m.Name, $sub, $(if ($m.HostName) { $m.HostName } else { '-' }))
+                    }
+                    if (-not $members) { Write-Host ("  {0}(비어 있음)$esc[0m" -f $sub) }
+
+                    if (-not $Yes) {
+                        $answer = Read-Host '그룹과 그 Host를 모두 삭제할까요? (y/N)'
+                        if ($answer -notmatch '^(y|yes)$') { Write-Host '취소했습니다.' -ForegroundColor DarkGray; return }
+                    }
+
+                    Remove-SshConfigLineRanges -Doc $doc -Ranges @([pscustomobject]@{ Start = $units[$at].StartLine; End = $units[$end - 1].EndLine })
+                    $backup = Save-SshConfigDoc -Doc $doc
+                    Write-Host ("그룹을 삭제했습니다: [{0}] Host {1}개  {2}(백업: {3})$esc[0m" -f $hit[0], $members.Count, $sub, $backup) -ForegroundColor Green
+                    Clear-SshConfigCache -Alias @($members | ForEach-Object { $_.Patterns })
+                    return
+                }
 
                 $all = @(Get-SshConfigHosts -ConfigPath $ConfigPath)
                 $targets = @(foreach ($w in $wanted) {
@@ -4086,6 +4178,24 @@ function ssh-config {
                     $note = if ($t.Shared) { '  (같은 Host 줄의 다른 별칭은 남긴다)' } else { '' }
                     Write-Host ("  {0}{1}$esc[0m  {2}{3}{4}$esc[0m" -f $head, $t.Alias, $sub, $(if ($t.HostName) { $t.HostName } else { '-' }), $note)
                 }
+
+                # 이번 삭제로 Host가 모두 빠지는 그룹은 그룹 머리도 지운다 (원래 비어 있던 그룹은 그대로).
+                $mainPath = [IO.Path]::GetFullPath((Expand-UserPath $ConfigPath))
+                $emptied = @()
+                if (Test-Path -LiteralPath $mainPath) {
+                    $units = (Get-SshConfigLayout -Doc (Read-SshConfigDoc -Path $mainPath)).Units
+                    $gone = @{}
+                    foreach ($t in $targets | Where-Object { $_.Source -eq $mainPath }) { $gone[$t.Alias.ToLowerInvariant()] = $true }
+
+                    for ($i = 0; $i -lt $units.Count; $i++) {
+                        if ($units[$i].Type -ne 'Banner') { continue }
+                        $members = @(for ($j = $i + 1; $j -lt (Get-SshConfigUnitRange $units $i); $j++) { $units[$j] })
+                        if (-not $members) { continue }
+                        $left = @($members | Where-Object { @($_.Patterns | Where-Object { -not $gone.ContainsKey($_.ToLowerInvariant()) }).Count })
+                        if (-not $left) { $emptied += $units[$i].Name }
+                    }
+                }
+                foreach ($g in $emptied) { Write-Host ("  {0}그룹 [{1}] 이 비게 되어 그룹 머리도 지웁니다$esc[0m" -f $sub, $g) }
 
                 if (-not $Yes) {
                     $answer = Read-Host '삭제할까요? (y/N)'
@@ -4111,8 +4221,15 @@ function ssh-config {
                         Remove-SshConfigBlankRun -Doc $doc -At $block.Start
                     }
 
+                    $removedBanners = @()
+                    if ($emptied -and $fileGroup.Name -eq $mainPath) {
+                        $removedBanners = @(Get-SshConfigEmptyBanners (Get-SshConfigLayout -Doc $doc).Units | Where-Object { $emptied -contains $_.Name })
+                        Remove-SshConfigLineRanges -Doc $doc -Ranges @($removedBanners | ForEach-Object { [pscustomobject]@{ Start = $_.StartLine; End = $_.EndLine } })
+                    }
+
                     $backup = Save-SshConfigDoc -Doc $doc
-                    Write-Host ("삭제했습니다: {0}  {1}(백업: {2})$esc[0m" -f (($fileGroup.Group | ForEach-Object { $_.Alias }) -join ', '), $sub, $backup) -ForegroundColor Green
+                    $bannerNote = if ($removedBanners) { "  (빈 그룹 머리도 지움: {0})" -f (($removedBanners | ForEach-Object { $_.Name }) -join ', ') } else { '' }
+                    Write-Host ("삭제했습니다: {0}{1}  {2}(백업: {3})$esc[0m" -f (($fileGroup.Group | ForEach-Object { $_.Alias }) -join ', '), $bannerNote, $sub, $backup) -ForegroundColor Green
                 }
 
                 Clear-SshConfigCache -Alias @($targets | ForEach-Object { $_.Alias })
@@ -6103,7 +6220,7 @@ function ssh-help {
     Add-Cmd "ssh-config [패턴]" "ssh config의 Host 목록 (별칭 하나를 정확히 주면 그 Host의 설정 전체)"
     Add-Note "추가: ssh-config -a <별칭> <[사용자@]주소[:포트]> [-p 포트] [-i 키] [-From <기존 별칭>] - -a만 쓰면 항목마다 물어본다"
     Add-Note "수정: ssh-config -e <별칭> [-n 주소] [-u 사용자] [-p 포트] [-o 키=값] [-x 키] [-Rename 새별칭] - 옵션 없이 쓰면 항목마다 물어본다"
-    Add-Note "삭제: ssh-config -d <별칭>... [-y]. 고칠 때마다 config.bak-<시각>으로 백업(최근 5개), 새 Host는 Host * 앞에 넣는다"
+    Add-Note "삭제: ssh-config -d <별칭>... [-y] (그룹이 비면 그룹 머리도) / -d -g <그룹> = 그룹째 / -d -Empty = 빈 그룹 머리 모두. 고칠 때마다 config.bak-<시각>으로 백업(최근 5개), 새 Host는 Host * 앞에 넣는다"
     Add-Note "그룹: 주석 3줄(#####/# 이름/#####) 또는 1줄(### 이름 ###)을 그룹 머리로 읽어 목록을 그룹별로 보여준다. ssh-config -g <그룹> 으로 거르기"
     Add-Note "ssh-config -a ... -g <그룹> 은 그 그룹 끝에 넣는다(없는 그룹이면 새로 만듦). ssh-config -m = 커서로 Host·그룹 순서를 바꾸는 화면"
 
