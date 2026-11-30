@@ -400,6 +400,80 @@ function upload-term
 
 
 #########################################################
+# 여러 pane 동시 실행 대비 (파일 잠금) 영역 Start
+#########################################################
+
+function Enter-FileLock {
+    # fnc-ignore
+    # 여러 pane이 같은 파일을 동시에 고치지 않도록 이름 있는 Mutex를 잡는다. 돌려받은 값을 try/finally에서 Exit-FileLock으로 꼭 푼다.
+    # 같은 이름을 잡는 쪽끼리만 먼저 온 순서대로 기다리고, 같은 pane 안에서 겹쳐 잡는 것(중첩 호출)은 바로 통과한다.
+    # 먼저 잡은 pane이 도중에 닫혀 버려진 잠금은 넘겨받는다. 제한 시간 안에 못 잡으면 오류로 멈춘다(뒤 작업은 실행되지 않음).
+    param(
+        [Parameter(Mandatory = $true, Position = 0)]
+        [string]$Name,
+
+        # 다른 프로그램과 같은 Mutex를 써야 할 때만 이름을 직접 준다(예: PSReadLine 히스토리 파일).
+        [string]$MutexName,
+
+        [int]$TimeoutSec = 120
+    )
+
+    if (-not $MutexName) { $MutexName = 'Local\pws-lock-' + ($Name -replace '[^A-Za-z0-9_.-]', '_') }
+
+    $mutex = [System.Threading.Mutex]::new($false, $MutexName)
+    $held = $false
+
+    try {
+        try { $held = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+
+        if (-not $held) {
+            Write-Host ("다른 창에서 {0} 작업 중 - 끝나면 이어서 진행합니다..." -f $Name) -ForegroundColor DarkCyan
+            $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+
+            # 짧게 나눠 기다려야 Ctrl+C로 빠져나올 수 있다.
+            while (-not $held -and [DateTime]::UtcNow -lt $deadline) {
+                try { $held = $mutex.WaitOne(200) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+            }
+        }
+    }
+    finally {
+        if (-not $held) { $mutex.Dispose() }
+    }
+
+    if (-not $held) { throw ("다른 창의 {0} 작업이 {1}초 넘게 끝나지 않아 중단합니다." -f $Name, $TimeoutSec) }
+
+    $mutex
+}
+
+function Exit-FileLock {
+    # fnc-ignore
+    # Enter-FileLock으로 잡은 잠금을 푼다.
+    param([System.Threading.Mutex]$Lock)
+
+    if (-not $Lock) { return }
+
+    try { $Lock.ReleaseMutex() } finally { $Lock.Dispose() }
+}
+
+function Get-PSReadLineHistoryMutexName {
+    # fnc-ignore
+    # PSReadLine이 히스토리 파일에 쓸 때 잡는 Mutex 이름. 같은 이름을 잡아야 다른 pane의 기록과 순서가 맞는다.
+    # 내부 메서드라 PSReadLine이 없거나 바뀌었으면 빈 문자열(호출한 쪽은 자기 잠금만 쓴다).
+    try {
+        $flags = [Reflection.BindingFlags]'NonPublic,Static,Instance'
+        $type = [Microsoft.PowerShell.PSConsoleReadLine]
+        $singleton = $type.GetField('_singleton', $flags).GetValue($null)
+        [string]$type.GetMethod('GetHistorySaveFileMutexName', $flags).Invoke($singleton, @())
+    }
+    catch { '' }
+}
+
+#########################################################
+# 여러 pane 동시 실행 대비 (파일 잠금) 영역 End
+#########################################################
+
+
+#########################################################
 # 명령 히스토리 관리 영역 Start
 #########################################################
 
@@ -429,26 +503,35 @@ function compact-his {
         return
     }
 
-    $lines = Get-Content -LiteralPath $path
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
-    $result = New-Object 'System.Collections.Generic.List[string]'
+    # 다른 pane의 PSReadLine이 읽고 고치는 사이에 명령을 덧붙이면 그 줄이 사라지므로, PSReadLine과 같은 잠금을 잡고 한다.
+    $mutexName = Get-PSReadLineHistoryMutexName
+    $lock = if ($mutexName) { Enter-FileLock 'history' -MutexName $mutexName } else { Enter-FileLock 'history' }
 
-    for ($i = $lines.Count - 1; $i -ge 0; $i--) {
-        $line = $lines[$i]
+    try {
+        $lines = Get-Content -LiteralPath $path
+        $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+        $result = New-Object 'System.Collections.Generic.List[string]'
 
-        if ([string]::IsNullOrWhiteSpace($line)) {
-            continue
+        for ($i = $lines.Count - 1; $i -ge 0; $i--) {
+            $line = $lines[$i]
+
+            if ([string]::IsNullOrWhiteSpace($line)) {
+                continue
+            }
+
+            if ($seen.Add($line)) {
+                $result.Add($line)
+            }
         }
 
-        if ($seen.Add($line)) {
-            $result.Add($line)
-        }
+        [array]::Reverse($result)
+
+        Copy-Item -LiteralPath $path -Destination ($path + ".bak") -Force
+        Set-Content -LiteralPath $path -Value $result -Encoding utf8
     }
-
-    [array]::Reverse($result)
-
-    Copy-Item -LiteralPath $path -Destination ($path + ".bak") -Force
-    Set-Content -LiteralPath $path -Value $result -Encoding utf8
+    finally {
+        Exit-FileLock $lock
+    }
 
     Write-Host ("history 정리 완료: {0} -> {1}" -f $lines.Count, $result.Count) -ForegroundColor Green
     Write-Host ("backup: {0}.bak" -f $path) -ForegroundColor DarkCyan
@@ -2328,7 +2411,19 @@ function Clear-ChangedHostKey {
 
     Write-Host "서버의 호스트 키가 기존 known_hosts 기록과 다릅니다 (IP 재사용 등으로 장비가 바뀐 경우)." -ForegroundColor Yellow
     Write-Host ("기존 항목을 정리한 뒤 등록을 계속합니다: {0}" -f $target) -ForegroundColor Yellow
-    del-host $target
+
+    # 지우기와 새 키 기록을 한 잠금 안에서 한다. 다른 창의 del-host가 파일을 다시 쓰는 도중에
+    # 이 창의 ssh가 새 키를 덧붙이면 그 줄이 사라지므로, 새 키는 여기서 미리 기록해 둔다
+    # (인증 전 단계에서 기록되므로 비밀번호가 없어도 된다 - 이후 ssh는 known_hosts를 쓰지 않는다).
+    $lock = Enter-FileLock 'known_hosts'
+    try {
+        del-host $target
+        & ssh @PortArgs -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o PasswordAuthentication=no -o ConnectTimeout=5 `
+            -o RemoteCommand=none -o RequestTTY=no $Destination exit 2>$null | Out-Null
+    }
+    finally {
+        Exit-FileLock $lock
+    }
 
     return $true
 }
@@ -2410,30 +2505,42 @@ function auth
 
     # 2) 사용할 키 결정: 없으면 생성, 하나면 그대로, 여러 개면 사용자에게 선택받기
     if ($pubKeys.Count -eq 0) {
-        if (-not (Test-Path -LiteralPath $sshDir)) {
-            New-Item -ItemType Directory -Path $sshDir | Out-Null
-        }
         $keyPath = Join-Path $sshDir 'id_ed25519'
         $pubKeyPath = "$keyPath.pub"
-        if (Test-Path -LiteralPath $keyPath) {
-            # 개인키만 있고 .pub이 없는 경우: 개인키를 덮어쓰지 않고 공개키만 다시 뽑아낸다.
-            Write-Host ("기존 개인키에서 공개키를 복원합니다: {0}" -f $keyPath) -ForegroundColor Yellow
-            & ssh-keygen -y -f $keyPath | Set-Content -LiteralPath $pubKeyPath -Encoding ascii
-            if ($LASTEXITCODE -ne 0) {
-                Remove-Item -LiteralPath $pubKeyPath -ErrorAction SilentlyContinue
-                Write-Error "공개키 복원에 실패했습니다."
-                return
+
+        # 여러 창에서 동시에 실행하면 서로 키를 덮어쓰거나 ssh-keygen이 덮어쓸지 묻는다.
+        # 한 창씩 만들고, 기다리는 동안 다른 창이 만든 키가 있으면 그것을 쓴다.
+        $keyLock = Enter-FileLock 'ssh-key'
+        try {
+            if (-not (Test-Path -LiteralPath $sshDir)) {
+                New-Item -ItemType Directory -Path $sshDir | Out-Null
+            }
+            if ((Test-Path -LiteralPath $keyPath) -and (Test-Path -LiteralPath $pubKeyPath)) {
+                Write-Host ("다른 창에서 만든 키를 사용합니다: {0}" -f $keyPath) -ForegroundColor DarkCyan
+            }
+            elseif (Test-Path -LiteralPath $keyPath) {
+                # 개인키만 있고 .pub이 없는 경우: 개인키를 덮어쓰지 않고 공개키만 다시 뽑아낸다.
+                Write-Host ("기존 개인키에서 공개키를 복원합니다: {0}" -f $keyPath) -ForegroundColor Yellow
+                & ssh-keygen -y -f $keyPath | Set-Content -LiteralPath $pubKeyPath -Encoding ascii
+                if ($LASTEXITCODE -ne 0) {
+                    Remove-Item -LiteralPath $pubKeyPath -ErrorAction SilentlyContinue
+                    Write-Error "공개키 복원에 실패했습니다."
+                    return
+                }
+            }
+            else {
+                Write-Host ("SSH 키가 없어 새로 생성합니다: {0}" -f $keyPath) -ForegroundColor Yellow
+                # PS 7.3 미만은 빈 문자열 인자가 네이티브 명령에 유실되므로 '""' 로 넘겨야 한다.
+                $emptyPass = if ($PSVersionTable.PSVersion -ge [version]'7.3') { '' } else { '""' }
+                & ssh-keygen -q -t ed25519 -f $keyPath -N $emptyPass
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Error "SSH 키 생성에 실패했습니다."
+                    return
+                }
             }
         }
-        else {
-            Write-Host ("SSH 키가 없어 새로 생성합니다: {0}" -f $keyPath) -ForegroundColor Yellow
-            # PS 7.3 미만은 빈 문자열 인자가 네이티브 명령에 유실되므로 '""' 로 넘겨야 한다.
-            $emptyPass = if ($PSVersionTable.PSVersion -ge [version]'7.3') { '' } else { '""' }
-            & ssh-keygen -q -t ed25519 -f $keyPath -N $emptyPass
-            if ($LASTEXITCODE -ne 0) {
-                Write-Error "SSH 키 생성에 실패했습니다."
-                return
-            }
+        finally {
+            Exit-FileLock $keyLock
         }
     }
     elseif ($pubKeys.Count -eq 1) {
@@ -2457,7 +2564,8 @@ function auth
     #    최초 접속이므로 여기서 서버 비밀번호를 물어본다.
     Write-Host ("공개키 등록: {0} -> {1}" -f (Split-Path $pubKeyPath -Leaf), $dest) -ForegroundColor Green
     Write-Host "서버 접속 비밀번호를 입력해 주세요." -ForegroundColor Yellow
-    $remoteCmd = 'umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; k=$(cat); grep -qxF "$k" ~/.ssh/authorized_keys || echo "$k" >> ~/.ssh/authorized_keys'
+    # 여러 창에서 같은 서버에 동시에 등록해도 같은 줄이 두 번 들어가지 않게 authorized_keys 자체에 flock을 건다(flock이 없는 서버는 잠금 없이 진행).
+    $remoteCmd = 'umask 077; mkdir -p ~/.ssh; touch ~/.ssh/authorized_keys; k=$(cat); { command -v flock >/dev/null 2>&1 && flock -w 30 9; grep -qxF "$k" ~/.ssh/authorized_keys || echo "$k" >> ~/.ssh/authorized_keys; } 9>>~/.ssh/authorized_keys'
     Get-Content -LiteralPath $pubKeyPath -TotalCount 1 | & ssh @portArgs @hostKeyArgs -o RemoteCommand=none -o RequestTTY=no $dest $remoteCmd
     if ($LASTEXITCODE -ne 0) {
         Write-Error ("공개키 등록에 실패했습니다 (exit code: {0})" -f $LASTEXITCODE)
@@ -2605,6 +2713,9 @@ function keep-title {
         $script = @'
 file="$HOME/.bashrc"
 if [ ! -f "$file" ]; then echo "RESULT=NOFILE"; exit 0; fi
+# 여러 창에서 같은 서버에 동시에 실행해도 한 번에 하나씩 고치게 한다(flock이 없는 서버는 잠금 없이 진행).
+exec 9>>"$file"
+command -v flock >/dev/null 2>&1 && flock -w 30 9
 if ! grep -q "pws keep-title" "$file"; then echo "RESULT=NOTFOUND"; exit 0; fi
 backup="$file.bak-pws-$(date +%Y%m%d-%H%M%S)"
 cp "$file" "$backup"
@@ -2616,7 +2727,10 @@ echo "BACKUP=$backup"
     else {
         $script = @'
 file="$HOME/.bashrc"
-if [ ! -f "$file" ]; then : > "$file"; fi
+# 파일이 없으면 만들고(있으면 비우지 않는다), 여러 창에서 같은 서버에 동시에 실행해도
+# 블록이 두 번 들어가지 않게 한 번에 하나씩 고친다(flock이 없는 서버는 잠금 없이 진행).
+exec 9>>"$file"
+command -v flock >/dev/null 2>&1 && flock -w 30 9
 if grep -q "pws keep-title" "$file"; then echo "RESULT=ALREADY"; exit 0; fi
 backup="$file.bak-pws-$(date +%Y%m%d-%H%M%S)"
 cp "$file" "$backup"
@@ -2756,82 +2870,104 @@ function del-host {
         return
     }
 
-    $backup = "{0}.{1}.bak" -f $knownHosts, (Get-Date -Format "yyyyMMddHHmmss")
-    Copy-Item -LiteralPath $knownHosts -Destination $backup -Force
+    # 여러 창에서 동시에 실행하면 서로 읽은 내용으로 덮어써 앞 창의 삭제가 되살아나므로 한 창씩 처리한다.
+    $lock = Enter-FileLock 'known_hosts'
+    try {
+        # 같은 초에 여러 창이 백업하면 이름이 겹쳐 덮어쓰므로 밀리초와 PID까지 붙인다.
+        $backup = "{0}.{1}-{2}.bak" -f $knownHosts, (Get-Date -Format "yyyyMMddHHmmssfff"), $PID
+        Copy-Item -LiteralPath $knownHosts -Destination $backup -Force
 
-    $lines = @(Get-Content -LiteralPath $knownHosts)
-    $result = New-Object System.Collections.Generic.List[string]
-    $removedTokenCount = 0
-    $removedLineCount = 0
+        $lines = @(Get-Content -LiteralPath $knownHosts)
+        $result = New-Object System.Collections.Generic.List[string]
+        $removedTokenCount = 0
+        $removedLineCount = 0
 
-    foreach ($line in $lines) {
-        if ([string]::IsNullOrWhiteSpace($line) -or $line.TrimStart().StartsWith('#')) {
-            $result.Add($line)
-            continue
-        }
-
-        if ($line -notmatch '^\s*(\S+)(.*)$') {
-            $result.Add($line)
-            continue
-        }
-
-        $hostField = $matches[1]
-        $rest = $matches[2]
-
-        if ($hostField.StartsWith('|1|') -or $hostField.StartsWith('|2|')) {
-            $result.Add($line)
-            continue
-        }
-
-        $hostEntries = $hostField -split ','
-        $keptHosts = New-Object System.Collections.Generic.List[string]
-
-        foreach ($entry in $hostEntries) {
-            $isMatch = $false
-
-            if ($entry -eq $Ip) {
-                $isMatch = $true
-            }
-            elseif ($entry -match '^\[(.+)\]:(\d+)$' -and $matches[1] -eq $Ip) {
-                $isMatch = $true
+        foreach ($line in $lines) {
+            if ([string]::IsNullOrWhiteSpace($line) -or $line.TrimStart().StartsWith('#')) {
+                $result.Add($line)
+                continue
             }
 
-            if ($isMatch) {
-                $removedTokenCount++
+            if ($line -notmatch '^\s*(\S+)(.*)$') {
+                $result.Add($line)
+                continue
+            }
+
+            $hostField = $matches[1]
+            $rest = $matches[2]
+
+            if ($hostField.StartsWith('|1|') -or $hostField.StartsWith('|2|')) {
+                $result.Add($line)
+                continue
+            }
+
+            $hostEntries = $hostField -split ','
+            $keptHosts = New-Object System.Collections.Generic.List[string]
+
+            foreach ($entry in $hostEntries) {
+                $isMatch = $false
+
+                if ($entry -eq $Ip) {
+                    $isMatch = $true
+                }
+                elseif ($entry -match '^\[(.+)\]:(\d+)$' -and $matches[1] -eq $Ip) {
+                    $isMatch = $true
+                }
+
+                if ($isMatch) {
+                    $removedTokenCount++
+                }
+                else {
+                    $keptHosts.Add($entry)
+                }
+            }
+
+            if ($keptHosts.Count -eq 0) {
+                if ($hostEntries.Count -gt 0) {
+                    $removedLineCount++
+                }
+                continue
+            }
+
+            if ($keptHosts.Count -ne $hostEntries.Count) {
+                $result.Add(($keptHosts -join ',') + $rest)
             }
             else {
-                $keptHosts.Add($entry)
+                $result.Add($line)
             }
         }
 
-        if ($keptHosts.Count -eq 0) {
-            if ($hostEntries.Count -gt 0) {
-                $removedLineCount++
-            }
-            continue
+        if ($removedTokenCount -eq 0) {
+            Write-Host ("삭제할 IP를 찾지 못했습니다: {0}" -f $Ip) -ForegroundColor Yellow
+            Write-Host ("backup: {0}" -f $backup) -ForegroundColor DarkCyan
+            return
         }
 
-        if ($keptHosts.Count -ne $hostEntries.Count) {
-            $result.Add(($keptHosts -join ',') + $rest)
-        }
-        else {
-            $result.Add($line)
-        }
-    }
+        # 임시 파일에 다 쓴 뒤 한 번에 바꿔 끼운다. 그대로 덮어쓰면 쓰는 도중에 다른 창의 ssh가
+        # 반쯤 빈 파일을 읽어 '처음 보는 서버'로 판단할 수 있다.
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        $tmp = "{0}.tmp-{1}" -f $knownHosts, $PID
+        [System.IO.File]::WriteAllLines($tmp, $result, $utf8NoBom)
 
-    if ($removedTokenCount -eq 0) {
-        Write-Host ("삭제할 IP를 찾지 못했습니다: {0}" -f $Ip) -ForegroundColor Yellow
+        $replaced = $false
+        for ($try = 0; $try -lt 10 -and -not $replaced; $try++) {
+            # 다른 프로그램(ssh)이 잠깐 열고 있으면 실패하므로 몇 번 다시 시도한다.
+            try { [System.IO.File]::Replace($tmp, $knownHosts, $null); $replaced = $true }
+            catch { Start-Sleep -Milliseconds 100 }
+        }
+        if (-not $replaced) {
+            Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
+            [System.IO.File]::WriteAllLines($knownHosts, $result, $utf8NoBom)
+        }
+
+        Write-Host ("삭제 완료: {0}" -f $Ip) -ForegroundColor Green
+        Write-Host ("삭제된 항목 수: {0}" -f $removedTokenCount)
+        Write-Host ("완전히 제거된 라인 수: {0}" -f $removedLineCount)
         Write-Host ("backup: {0}" -f $backup) -ForegroundColor DarkCyan
-        return
     }
-
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllLines($knownHosts, $result, $utf8NoBom)
-
-    Write-Host ("삭제 완료: {0}" -f $Ip) -ForegroundColor Green
-    Write-Host ("삭제된 항목 수: {0}" -f $removedTokenCount)
-    Write-Host ("완전히 제거된 라인 수: {0}" -f $removedLineCount)
-    Write-Host ("backup: {0}" -f $backup) -ForegroundColor DarkCyan
+    finally {
+        Exit-FileLock $lock
+    }
 }
 
 #########################################################
@@ -5613,7 +5749,11 @@ function Add-RtRecent {
 
     if ([string]::IsNullOrWhiteSpace($Sv) -or [string]::IsNullOrWhiteSpace($Path)) { return }
 
+    $lock = $null
     try {
+        # 덧붙이기만이면 겹쳐도 되지만, 줄이는 동안 다른 창이 덧붙인 줄은 사라지므로 한 창씩 한다.
+        $lock = Enter-FileLock 'rt-recent' -TimeoutSec 10
+
         $line = "{0}`t{1}`t{2}" -f $Sv, $Path, (Get-Date).ToString('yyyy-MM-dd HH:mm')
         Add-Content -LiteralPath $global:rt_recent_file -Value $line -Encoding utf8
 
@@ -5626,6 +5766,7 @@ function Add-RtRecent {
         }
     }
     catch { }
+    finally { Exit-FileLock $lock }
 }
 
 function Get-RtRecent {
@@ -6245,6 +6386,7 @@ function ssh-help {
     Add-Cmd "init-sv [대상] [포트]" "새 서버 초기 설정을 한 번에 (= auth 공개키 등록 + keep-title)"
     Add-Note "키 인증이 확인된 뒤에만 keep-title로 넘어간다. 인자 규칙은 auth와 같다"
     Add-Note "auth·keep-title을 따로 실행해도 되고, 이미 끝난 단계는 건너뛴다"
+    Add-Note "여러 pane에서 한꺼번에 실행해도 known_hosts 정리·키 생성은 한 창씩 차례로 처리한다 (기다리는 창은 안내 후 이어서 진행)"
     Add-Cmd "p [대상]"         "ping 상태 감시 (= ping-watch, 대상을 생략하면 SVIP)"
     Add-Note "한 줄에서 갱신되고 상태가 바뀔 때만 기록이 남는다 (재부팅 확인용)"
     Add-Note "대상에 IP나 호스트명을 직접 줄 수 있다. -i 간격(초) -c 횟수, 종료는 Ctrl+C"
