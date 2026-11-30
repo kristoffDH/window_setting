@@ -1834,9 +1834,12 @@ function ssh-con {
 
     # 인자 없이 접속하면 원격 로그인 셸에서 TMOUT을 풀고 대화형 셸을 연다 (~/.ssh/config의 RemoteCommand 대신).
     # config에 RemoteCommand가 남아 있으면 명령과 함께 쓸 수 없다는 오류가 나므로 무효화한다. 인자를 주면 예전처럼 그대로 넘긴다.
+    # $SVDIR(sw로 지정)이 있으면 그 디렉터리로 이동한 뒤 셸을 연다. 경로는 따옴표 없이 넘겨 ~가 원격에서 펼쳐진다 (공백 경로는 미지원).
     if (-not $Args) {
-        Write-Host ("connecting: ssh {0}  (TMOUT 해제)" -f $global:SV) -ForegroundColor Green
-        & ssh -t -o RemoteCommand=none $global:SV 'exec $SHELL -lic ''unset TMOUT; exec $SHELL -i'''
+        $cdPart = ''
+        if (-not [string]::IsNullOrWhiteSpace($global:SVDIR)) { $cdPart = "cd $($global:SVDIR); " }
+        Write-Host ("connecting: ssh {0}  (TMOUT 해제{1})" -f $global:SV, $(if ($cdPart) { ", cd $global:SVDIR" })) -ForegroundColor Green
+        & ssh -t -o RemoteCommand=none $global:SV ('exec $SHELL -lic ''unset TMOUT; ' + $cdPart + 'exec $SHELL -i''')
         return
     }
 
@@ -6390,6 +6393,7 @@ function ssh-help {
     Add-Title "[ 2. 접속 / 세션 ]"
     Add-Cmd "c"                "선택된 SV로 ssh 접속 (= ssh-con, 시스템 ssh 사용) - 원격 TMOUT을 풀고 연다, c <명령·옵션>은 그대로 전달"
     Add-Note "뒤에 붙인 인자는 그대로 ssh로 전달된다 (예: c -L 8080:localhost:80)"
+    Add-Note "sw로 원격 작업 디렉터리를 정해 두면 인자 없는 c는 접속 후 그 디렉터리에서 시작한다 (공백 있는 경로는 미지원)"
     Add-Cmd "auth [대상] [포트]" "공개키를 등록해 비밀번호 없이 접속하게 만든다"
     Add-Note "인자 없이 auth = 선택된 SV 대상. 사용법은 auth -h"
     Add-Note "예: auth user@10.0.0.5 2222  /  auth myhost (config 별칭은 포트 자동)"

@@ -30,6 +30,19 @@ function cu-ssh-cmd {
 function cu-status {
     # Claude 사용량 수집기 점검 - cron 등록/누적 건수/마지막 수집/로그인 상태를 실측
     cu-ssh 'status.sh'
+
+    # 이 PC 보조 수집 계정의 로그인 만료 시각 (claude auth status 의 loginExpiresAt)
+    Write-Host ''
+    Write-Host '== 이 PC 로그인 (보조 수집) =='
+    $env:DISABLE_AUTOUPDATER = '1'
+    $a = try { claude auth status 2>$null | ConvertFrom-Json } catch { $null }
+    if ($a -and $a.loggedIn -and $a.loginExpiresAt) {
+        $exp = ([datetime]$a.loginExpiresAt).ToLocalTime()
+        Write-Host ('  로그인 만료: {0:yyyy-MM-dd HH:mm} ({1}일 남음)' -f $exp, [int][Math]::Floor(($exp - (Get-Date)).TotalDays))
+    }
+    elseif ($a -and -not $a.loggedIn) { Write-Host '  [!] 로그아웃 상태 - 일반 터미널에서 claude → /login 후 cu-local 로 확인' -ForegroundColor Red }
+    elseif ($a) { Write-Host ('  로그인됨 · 만료 시각은 확인 불가 (claude {0} 은 loginExpiresAt 을 알려주지 않음)' -f ((claude --version) -split ' ')[0]) -ForegroundColor DarkGray }
+    else { Write-Host '  로그인 만료: 확인 불가 (claude auth status 출력을 읽지 못함)' -ForegroundColor DarkGray }
 }
 
 function cu-report {
