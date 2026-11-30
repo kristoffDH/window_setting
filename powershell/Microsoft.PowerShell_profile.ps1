@@ -2859,7 +2859,7 @@ function init-sv {
 }
 
 function del-host {
-    # known_hosts에서 지정한 IP 항목을 삭제한다(자동 백업 생성).
+    # known_hosts에서 지정한 IP 항목을 삭제한다(지울 항목이 있을 때만 백업, 최근 5개 유지).
     param(
         [Parameter(Mandatory = $true, Position = 0)]
         [string]$Ip
@@ -2875,10 +2875,6 @@ function del-host {
     # 여러 창에서 동시에 실행하면 서로 읽은 내용으로 덮어써 앞 창의 삭제가 되살아나므로 한 창씩 처리한다.
     $lock = Enter-FileLock 'known_hosts'
     try {
-        # 같은 초에 여러 창이 백업하면 이름이 겹쳐 덮어쓰므로 밀리초와 PID까지 붙인다.
-        $backup = "{0}.{1}-{2}.bak" -f $knownHosts, (Get-Date -Format "yyyyMMddHHmmssfff"), $PID
-        Copy-Item -LiteralPath $knownHosts -Destination $backup -Force
-
         $lines = @(Get-Content -LiteralPath $knownHosts)
         $result = New-Object System.Collections.Generic.List[string]
         $removedTokenCount = 0
@@ -2941,9 +2937,19 @@ function del-host {
 
         if ($removedTokenCount -eq 0) {
             Write-Host ("삭제할 IP를 찾지 못했습니다: {0}" -f $Ip) -ForegroundColor Yellow
-            Write-Host ("backup: {0}" -f $backup) -ForegroundColor DarkCyan
             return
         }
+
+        # 실제로 지울 때만 백업한다. 같은 초에 여러 창이 백업해도 겹치지 않게 밀리초와 PID까지 붙인다.
+        $backup = "{0}.{1}-{2}.bak" -f $knownHosts, (Get-Date -Format "yyyyMMddHHmmssfff"), $PID
+        Copy-Item -LiteralPath $knownHosts -Destination $backup -Force
+
+        # 백업은 최근 5개만 남긴다(이름의 시각 = 시간 순서, 예전 초 단위 이름도 같은 순서로 정렬된다).
+        # Copy-Item은 원본의 수정 시각을 그대로 옮기므로 시각이 아니라 이름으로 고른다.
+        Get-ChildItem -LiteralPath (Split-Path -Parent $knownHosts) -Filter 'known_hosts.*.bak' -File |
+            Where-Object { $_.Name -match '^known_hosts\.\d{14}(\d{3}-\d+)?\.bak$' } |
+            Sort-Object Name -Descending | Select-Object -Skip 5 |
+            Remove-Item -Force -ErrorAction SilentlyContinue
 
         # 임시 파일에 다 쓴 뒤 한 번에 바꿔 끼운다. 그대로 덮어쓰면 쓰는 도중에 다른 창의 ssh가
         # 반쯤 빈 파일을 읽어 '처음 보는 서버'로 판단할 수 있다.
@@ -3893,9 +3899,14 @@ function ssh-config {
     }
 
     $ErrorActionPreference = 'Stop'
+    $lock = $null
 
     try {
         $mode = $PSCmdlet.ParameterSetName
+
+        # 고치는 명령(-a/-e/-d/-m)은 읽기부터 저장까지 한 창씩 한다. 여러 창에서 동시에 고치면
+        # 각자 읽은 내용으로 덮어써 앞 창의 추가·삭제가 사라진다. (-m·물어보는 -a/-e는 입력하는 동안에도 잡고 있으므로 넉넉히 기다린다)
+        if ($mode -ne 'List') { $lock = Enter-FileLock 'ssh-config' -TimeoutSec 300 }
 
         switch ($mode) {
             'List' {
@@ -4375,6 +4386,7 @@ function ssh-config {
         }
     }
     catch { Write-Error -Message $_.Exception.Message -ErrorAction Continue }
+    finally { Exit-FileLock $lock }
 }
 
 # ssh-config 별칭 Tab 자동완성 (목록·수정·삭제할 Host, -From으로 복사할 Host). config 파싱만, 네트워크 조회 없음.
@@ -6518,7 +6530,7 @@ function ssh-help {
     Add-Cmd "Tab을 눌러도 그대로" "원격에 그 이름으로 시작하는 경로가 없다 (리눅스는 대소문자 구분). 전혀 안 되면 키 인증 문제 - auth 실행"
     Add-Cmd "변수 미설정 안내"    "up/dn/rl은 ss가, rr은 ss + sd가 모두 필요하다"
     Add-Cmd "호스트 키 경고"     "REMOTE HOST IDENTIFICATION HAS CHANGED - auth가 자동 정리한다"
-    Add-Note "수동으로 지우려면 del-host <IP> (known_hosts 자동 백업 후 해당 항목 삭제)"
+    Add-Note "수동으로 지우려면 del-host <IP> (지울 항목이 있을 때만 known_hosts 백업 - 최근 5개 유지)"
     Add-Cmd "ping 되는데 접속 불가" "pt로 포트 확인 - sshd 기동 전이면 잠시 후 다시 시도"
     Add-Cmd "rb가 안 끝날 때"    "다운을 못 잡으면 재부팅 전이거나 ping이 막힌 경우 - pt로 포트 확인"
     Add-Cmd "전체 명령 목록"     "fnc (함수 목록) / fnc-alias (alias 목록)"
