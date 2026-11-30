@@ -508,7 +508,8 @@ function compact-his {
     $lock = if ($mutexName) { Enter-FileLock 'history' -MutexName $mutexName } else { Enter-FileLock 'history' }
 
     try {
-        $lines = Get-Content -LiteralPath $path
+        # 한 줄뿐이면 Get-Content가 문자열 하나를 돌려줘 $lines[$i]가 글자가 되므로 배열로 받는다.
+        $lines = @(Get-Content -LiteralPath $path)
         $seen = New-Object 'System.Collections.Generic.HashSet[string]'
         $result = New-Object 'System.Collections.Generic.List[string]'
 
@@ -524,7 +525,8 @@ function compact-his {
             }
         }
 
-        [array]::Reverse($result)
+        # [array]::Reverse($result)는 List를 배열 사본으로 바꿔 사본만 뒤집으므로(원본은 최신이 맨 위로 저장됨) List 자신의 Reverse를 쓴다.
+        $result.Reverse()
 
         Copy-Item -LiteralPath $path -Destination ($path + ".bak") -Force
         Set-Content -LiteralPath $path -Value $result -Encoding utf8
