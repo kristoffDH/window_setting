@@ -5757,7 +5757,16 @@ function rs {
 }
 # rt로 본 로그 경로를 기억해 두는 파일. 한 줄에 'SV<TAB>경로<TAB>시각'을 덧붙이기만 한다
 # (여러 pane이 동시에 기록해도 서로 덮어쓰지 않는다). 이 PC에만 남고 저장소에는 올라가지 않는다.
-$global:rt_recent_file = Join-Path (Split-Path -Parent $PROFILE.CurrentUserCurrentHost) 'rt-recent.txt'
+# 위치는 프로필 폴더의 remote-tail\ (rt = remote tail, ws의 workspaces\·fld의 fld\ 와 같은 높이). 시험할 때는 이 변수를 임시 경로로 돌린다.
+$global:rt_recent_file = Join-Path (Split-Path -Parent $PROFILE.CurrentUserCurrentHost) 'remote-tail\rt-recent.txt'
+# 예전 위치(프로필 폴더 rt-recent.txt)에 남은 기록은 처음 한 번 새 위치로 옮긴다. 새 위치에 이미 있으면 손대지 않는다.
+# 여러 pane이 동시에 프로필을 읽어 먼저 옮겨 간 경우에도 오류를 내지 않는다.
+$rt_old_recent = Join-Path (Split-Path -Parent $PROFILE.CurrentUserCurrentHost) 'rt-recent.txt'
+if ((Test-Path -LiteralPath $rt_old_recent) -and -not (Test-Path -LiteralPath $global:rt_recent_file)) {
+    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $global:rt_recent_file) -Force
+    Move-Item -LiteralPath $rt_old_recent -Destination $global:rt_recent_file -ErrorAction Ignore
+}
+Remove-Variable rt_old_recent
 
 function Add-RtRecent {
     # fnc-ignore
@@ -5772,6 +5781,8 @@ function Add-RtRecent {
         $lock = Enter-FileLock 'rt-recent' -TimeoutSec 10
 
         $line = "{0}`t{1}`t{2}" -f $Sv, $Path, (Get-Date).ToString('yyyy-MM-dd HH:mm')
+        $dir = Split-Path -Parent $global:rt_recent_file
+        if (-not [IO.Directory]::Exists($dir)) { $null = [IO.Directory]::CreateDirectory($dir) }
         Add-Content -LiteralPath $global:rt_recent_file -Value $line -Encoding utf8
 
         $all = @(Get-Content -LiteralPath $global:rt_recent_file -Encoding utf8)
@@ -6461,7 +6472,7 @@ function ssh-help {
     Add-Section "로그 보기"
     Add-Cmd "rt [로그경로]"     "원격 로그를 실시간으로 따라 본다 (tail -F, 종료 Ctrl+C)"
     Add-Note "경로 없이 rt 만 입력하면 최근에 본 로그 목록에서 고른다 - 지금 서버에서 본 것이 먼저 나온다 (rt -p error 처럼 옵션은 그대로)"
-    Add-Note "내용이 실제로 나온 로그만 기억한다. 기록은 이 PC의 rt-recent.txt (프로필 폴더)"
+    Add-Note "내용이 실제로 나온 로그만 기억한다. 기록은 이 PC의 프로필 폴더 remote-tail\rt-recent.txt"
     Add-Note "ERROR/FATAL 빨강, WARN 노랑, DEBUG/TRACE 흐리게, INFO/NOTICE는 수준 표시만 흐리게"
     Add-Note "줄 맨 앞(또는 시각 뒤)의 수준 표시를 먼저 본다 - Info 줄이 본문의 error 때문에 빨개지지 않는다"
     Add-Note "수준 표시가 없는 줄은 낱말(error/fail/denied 등)로 판단하고, 맨 앞 시각은 흐리게 - 색은 모두 이 PC에서 입힌다"
@@ -8450,10 +8461,11 @@ $fld_profile_dir = Split-Path -Parent $PROFILE.CurrentUserCurrentHost
 foreach ($fld_old_store in (Join-Path $fld_profile_dir 'workspaces\fld\fld.json'), (Join-Path $fld_profile_dir 'fld.json')) {
     if ((Test-Path -LiteralPath $fld_old_store) -and -not (Test-Path -LiteralPath $global:fld_store_file)) {
         $null = New-Item -ItemType Directory -Path (Split-Path -Parent $global:fld_store_file) -Force
-        Move-Item -LiteralPath $fld_old_store -Destination $global:fld_store_file
+        # 여러 pane이 동시에 프로필을 읽어 먼저 옮겨 간 경우에도 오류를 내지 않는다.
+        Move-Item -LiteralPath $fld_old_store -Destination $global:fld_store_file -ErrorAction Ignore
         $fld_old_dir = Split-Path -Parent $fld_old_store
-        if ($fld_old_dir -ne $fld_profile_dir -and -not (Get-ChildItem -LiteralPath $fld_old_dir -Force)) {
-            Remove-Item -LiteralPath $fld_old_dir
+        if ($fld_old_dir -ne $fld_profile_dir -and (Test-Path -LiteralPath $fld_old_dir) -and -not (Get-ChildItem -LiteralPath $fld_old_dir -Force)) {
+            Remove-Item -LiteralPath $fld_old_dir -ErrorAction Ignore
         }
     }
 }
