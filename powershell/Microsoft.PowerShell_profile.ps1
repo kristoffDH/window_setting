@@ -8441,16 +8441,23 @@ Register-WsPaneAgent
 # 실측한 제약: Navigate2의 새 탭 플래그(0x800)는 무시되고, 탭 객체의 Quit()은 탭을 닫지 못한다.
 #             Navigate2는 ::{GUID}를 받지 못해 shell:::{GUID}로 바꿔 넘긴다.
 
-# 세트 저장 파일 - ws 스냅샷과 같은 workspaces 폴더의 fld\ 하위 (저장소 미반영). ws 목록은 workspaces\*.json만 읽어서 섞이지 않는다.
+# 세트 저장 파일 - 프로필 폴더의 fld\ (ws의 workspaces\ 와 같은 높이, 명령마다 폴더 하나, 저장소 미반영).
 # 시험할 때는 이 변수를 임시 경로로 돌린다.
-$global:fld_store_file = Join-Path (Split-Path -Parent $PROFILE.CurrentUserCurrentHost) 'workspaces\fld\fld.json'
-# 예전 위치(프로필 폴더 fld.json)에 남은 세트 파일은 처음 한 번 새 위치로 옮긴다 (다른 PC에 프로필을 옮겼을 때 대비)
-$fld_old_store = Join-Path (Split-Path -Parent $PROFILE.CurrentUserCurrentHost) 'fld.json'
-if ((Test-Path -LiteralPath $fld_old_store) -and -not (Test-Path -LiteralPath $global:fld_store_file)) {
-    $null = New-Item -ItemType Directory -Path (Split-Path -Parent $global:fld_store_file) -Force
-    Move-Item -LiteralPath $fld_old_store -Destination $global:fld_store_file
+$global:fld_store_file = Join-Path (Split-Path -Parent $PROFILE.CurrentUserCurrentHost) 'fld\fld.json'
+# 예전 위치(workspaces\fld\fld.json, 그 전의 프로필 폴더 fld.json)에 남은 세트 파일은 처음 한 번 새 위치로 옮긴다 (다른 PC에 프로필을 옮겼을 때 대비)
+# 새 위치에 이미 있으면 손대지 않는다. workspaces\fld 폴더는 옮긴 뒤 비었을 때만 지운다.
+$fld_profile_dir = Split-Path -Parent $PROFILE.CurrentUserCurrentHost
+foreach ($fld_old_store in (Join-Path $fld_profile_dir 'workspaces\fld\fld.json'), (Join-Path $fld_profile_dir 'fld.json')) {
+    if ((Test-Path -LiteralPath $fld_old_store) -and -not (Test-Path -LiteralPath $global:fld_store_file)) {
+        $null = New-Item -ItemType Directory -Path (Split-Path -Parent $global:fld_store_file) -Force
+        Move-Item -LiteralPath $fld_old_store -Destination $global:fld_store_file
+        $fld_old_dir = Split-Path -Parent $fld_old_store
+        if ($fld_old_dir -ne $fld_profile_dir -and -not (Get-ChildItem -LiteralPath $fld_old_dir -Force)) {
+            Remove-Item -LiteralPath $fld_old_dir
+        }
+    }
 }
-Remove-Variable fld_old_store
+Remove-Variable fld_profile_dir, fld_old_store, fld_old_dir -ErrorAction Ignore
 
 function Read-FldSets {
     # fnc-ignore
